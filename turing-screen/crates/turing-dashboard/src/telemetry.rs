@@ -4,7 +4,7 @@
 //! Sizes use 1024-based units but are printed as `KB`, `MB` and `GB`.
 
 use std::collections::VecDeque;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
 use nvml_wrapper::enum_wrappers::device::TemperatureSensor;
@@ -78,14 +78,37 @@ struct NetState {
     at: Instant,
 }
 
+/// How often slowly changing data (disk usage, temperature sensors) is
+/// re-read; everything else is refreshed on every [`Sampler::sample`].
+pub const SLOW_POLL: Duration = Duration::from_secs(5);
+
+/// Whether a slow-poll refresh last done at `last` (`None`: never) is due
+/// at `now`: on the first call and then once [`SLOW_POLL`] has elapsed.
+pub fn slow_poll_due(last: Option<Instant>, now: Instant) -> bool {
+    last.is_none_or(|t| now.duration_since(t) >= SLOW_POLL)
+}
+
+/// Only RAM: the dashboard never shows swap, and on Windows the swap figures
+/// come from `K32GetPerformanceInfo`, which costs ~20 ms per call.
+fn ram_only() -> MemoryRefreshKind {
+    MemoryRefreshKind::nothing().with_ram()
+}
+
 /// [`Sampler`] backed by `sysinfo` and, when available, NVML.
 pub struct SysInfoSampler {
     sys: System,
     disks: Disks,
     networks: Networks,
-    components: Components,
+    /// Temperature sensors; `None` on Windows, where `sysinfo` reads them
+    /// through a WMI query of `MSAcpi_ThermalZoneTemperature` on every
+    /// refresh (~12 ms, and a fresh COM connection each time when the query
+    /// is refused), and the only sensor it can report is labelled
+    /// `"Computer"`, which never counts as a CPU temperature here.
+    components: Option<Components>,
     nvml: Option<Nvml>,
     net: Option<NetState>,
+    /// When disks and sensors were last refreshed.
+    slow_at: Option<Instant>,
 }
 
 impl SysInfoSampler {
@@ -96,15 +119,29 @@ impl SysInfoSampler {
     pub fn new() -> Self {
         let mut sys = System::new();
         sys.refresh_cpu_all();
-        sys.refresh_memory_specifics(MemoryRefreshKind::everything());
+        sys.refresh_memory_specifics(ram_only());
         Self {
             sys,
             disks: Disks::new_with_refreshed_list(),
             networks: Networks::new_with_refreshed_list(),
-            components: Components::new_with_refreshed_list(),
+            components: (!cfg!(windows)).then(Components::new_with_refreshed_list),
             nvml: Nvml::init().ok(),
             net: None,
+            slow_at: None,
         }
+    }
+
+    /// Refresh disks and temperature sensors when [`slow_poll_due`] says so.
+    fn refresh_slow(&mut self) {
+        let now = Instant::now();
+        if !slow_poll_due(self.slow_at, now) {
+            return;
+        }
+        self.disks.refresh(true);
+        if let Some(c) = &mut self.components {
+            c.refresh(true);
+        }
+        self.slow_at = Some(now);
     }
 
     fn gpu(&self) -> Option<GpuStats> {
@@ -128,6 +165,7 @@ impl SysInfoSampler {
     fn cpu_temp(&self) -> Option<f32> {
         self.components
             .iter()
+            .flat_map(|c| c.iter())
             .filter(|c| {
                 let l = c.label().to_ascii_lowercase();
                 ["cpu", "tctl", "tdie", "package", "core"]
@@ -260,10 +298,9 @@ fn is_system_mount(mount: &str) -> bool {
 impl Sampler for SysInfoSampler {
     fn sample(&mut self) -> Snapshot {
         self.sys.refresh_cpu_usage();
-        self.sys.refresh_memory();
-        self.disks.refresh(true);
+        self.sys.refresh_memory_specifics(ram_only());
         self.networks.refresh(true);
-        self.components.refresh(true);
+        self.refresh_slow();
         let (net_down_bps, net_up_bps) = self.throughput();
         let (disk_label, disk_used, disk_total) = self.disk();
         let mem_total = self.sys.total_memory();
@@ -380,7 +417,21 @@ pub fn fmt_temp(t: Option<f32>) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::select_interface;
+    use super::{select_interface, slow_poll_due, SLOW_POLL};
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn slow_poll_is_due_at_first_then_every_period() {
+        let t0 = Instant::now();
+        assert!(slow_poll_due(None, t0));
+        assert!(!slow_poll_due(Some(t0), t0));
+        assert!(!slow_poll_due(
+            Some(t0),
+            t0 + SLOW_POLL - Duration::from_millis(1)
+        ));
+        assert!(slow_poll_due(Some(t0), t0 + SLOW_POLL));
+        assert!(slow_poll_due(Some(t0), t0 + 3 * SLOW_POLL));
+    }
 
     fn t(list: &[(&str, u64, u64)]) -> Vec<(String, u64, u64)> {
         list.iter()
